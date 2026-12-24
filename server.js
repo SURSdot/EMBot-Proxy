@@ -1,5 +1,14 @@
-const UPSTREAM_ORIGIN = 'https://api.telegram.org';
-const TIMEOUT_MS = 40_000;
+const http = require('http');
+const https = require('https');
+const crypto = require('crypto');
+
+const PORT = Number(process.env.PORT || 3000);
+const PROXY_SECRET = process.env.PROXY_SECRET || '';
+
+const upstreamAgent = new https.Agent({
+  keepAlive: true,
+  maxSockets: 64,
+});
 
 const STRIP_REQ_HEADERS = new Set([
   'host',
@@ -13,92 +22,75 @@ const STRIP_REQ_HEADERS = new Set([
   'trailer',
   'transfer-encoding',
   'upgrade',
+  'x-forwarded-for',
+  'x-forwarded-host',
+  'x-forwarded-proto',
+  'x-real-ip',
   'cf-connecting-ip',
   'cf-ipcountry',
   'cf-ray',
   'cf-visitor',
   'cdn-loop',
-  'x-forwarded-for',
-  'x-forwarded-host',
-  'x-forwarded-proto',
-  'x-real-ip',
 ]);
 
-const STRIP_RES_HEADERS = new Set([
-  'connection',
-  'keep-alive',
-  'proxy-connection',
-  'transfer-encoding',
-  'upgrade',
-]);
+function safeEqual(a, b) {
+  const hashA = crypto.createHash('sha256').update(String(a || '')).digest();
+  const hashB = crypto.createHash('sha256').update(String(b || '')).digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+}
 
-const encoder = new TextEncoder();
+const server = http.createServer((req, res) => {
+  const url = req.url || '/';
 
-function jsonResponse(body, status = 200) {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { 'Content-Type': 'application/json' },
+  if (url === '/' || url === '/health') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({ ok: true }));
+  }
+
+  if (PROXY_SECRET && !safeEqual(req.headers['x-proxy-secret'], PROXY_SECRET)) {
+    res.writeHead(403, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({ ok: false, error_code: 403, description: 'Forbidden' }));
+  }
+
+  if (!url.startsWith('/bot') && !url.startsWith('/file/bot')) {
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({ ok: false, error_code: 404, description: 'Not found' }));
+  }
+
+  const headers = {};
+  for (const [key, value] of Object.entries(req.headers)) {
+    if (!STRIP_REQ_HEADERS.has(key.toLowerCase())) {
+      headers[key] = value;
+    }
+  }
+
+  const proxyReq = https.request(
+    {
+      hostname: 'api.telegram.org',
+      port: 443,
+      path: url,
+      method: req.method,
+      headers,
+      agent: upstreamAgent,
+    },
+    (proxyRes) => {
+      res.writeHead(proxyRes.statusCode || 502, proxyRes.headers);
+      proxyRes.pipe(res, { end: true });
+    }
+  );
+
+  proxyReq.setTimeout(40000, () => proxyReq.destroy(new Error('Upstream timeout')));
+  proxyReq.on('error', () => {
+    if (!res.headersSent) res.writeHead(502, { 'Content-Type': 'application/json' });
+    if (!res.writableEnded) {
+      res.end(JSON.stringify({ ok: false, error_code: 502, description: 'Bad gateway' }));
+    }
   });
-}
 
-async function safeEqual(provided, expected) {
-  const [hashA, hashB] = await Promise.all([
-    crypto.subtle.digest('SHA-256', encoder.encode(String(provided || ''))),
-    crypto.subtle.digest('SHA-256', encoder.encode(String(expected || ''))),
-  ]);
-  return crypto.subtle.timingSafeEqual(hashA, hashB);
-}
+  req.on('error', (err) => proxyReq.destroy(err));
+  req.pipe(proxyReq, { end: true });
+});
 
-export default {
-  async fetch(request, env) {
-    const url = new URL(request.url);
-
-    if (url.pathname === '/' || url.pathname === '/health') {
-      return jsonResponse({ ok: true }, 200);
-    }
-
-    const expectedSecret = env.PROXY_SECRET || '';
-    if (expectedSecret) {
-      const provided = request.headers.get('x-proxy-secret');
-      if (!provided || !(await safeEqual(provided, expectedSecret))) {
-        return jsonResponse({ ok: false, error_code: 403, description: 'Forbidden' }, 403);
-      }
-    }
-
-    if (!url.pathname.startsWith('/bot') && !url.pathname.startsWith('/file/bot')) {
-      return jsonResponse({ ok: false, error_code: 404, description: 'Not found' }, 404);
-    }
-
-    const reqHeaders = new Headers();
-    for (const [key, value] of request.headers.entries()) {
-      if (!STRIP_REQ_HEADERS.has(key.toLowerCase())) {
-        reqHeaders.set(key, value);
-      }
-    }
-
-    const hasBody = request.method !== 'GET' && request.method !== 'HEAD';
-
-    try {
-      const upstreamRes = await fetch(`${UPSTREAM_ORIGIN}${url.pathname}${url.search}`, {
-        method: request.method,
-        headers: reqHeaders,
-        body: hasBody ? request.body : undefined,
-        signal: AbortSignal.timeout(TIMEOUT_MS),
-      });
-
-      const resHeaders = new Headers();
-      for (const [key, value] of upstreamRes.headers.entries()) {
-        if (!STRIP_RES_HEADERS.has(key.toLowerCase())) {
-          resHeaders.set(key, value);
-        }
-      }
-
-      return new Response(upstreamRes.body, {
-        status: upstreamRes.status,
-        headers: resHeaders,
-      });
-    } catch {
-      return jsonResponse({ ok: false, error_code: 502, description: 'Bad gateway' }, 502);
-    }
-  },
-};
+server.listen(PORT, '0.0.0.0', () => {
+  console.log(`Proxy listening on 0.0.0.0:${PORT}`);
+});
